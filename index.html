@@ -69,6 +69,19 @@
   .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .empty { color: var(--muted); grid-column: 1 / -1; }
 
+  .toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin: 32px 0 12px; }
+  .toolbar h2 { margin: 0; }
+  .toolbar .actions { margin: 0; }
+  .thumb { position: relative; }
+  .thumb.selected { outline: 3px solid var(--accent); outline-offset: 1px; }
+  .thumb .tick {
+    position: absolute; top: 6px; right: 6px;
+    width: 24px; height: 24px; border-radius: 50%;
+    background: var(--accent); color: #fff;
+    display: none; place-items: center; font-size: 14px; line-height: 1;
+  }
+  .thumb.selected .tick { display: grid; }
+
   dialog {
     border: 0; padding: 0; border-radius: 10px;
     max-width: min(92vw, 900px); background: var(--surface);
@@ -97,7 +110,13 @@
   </section>
 
   <section aria-label="Galeri">
-    <h2>Galeri</h2>
+    <div class="toolbar">
+      <h2>Galeri</h2>
+      <div class="actions">
+        <button id="btnSelect" class="secondary">Pilih foto</button>
+        <button id="btnPdfSelected" disabled>Buat PDF</button>
+      </div>
+    </div>
     <div id="gallery"></div>
   </section>
 </main>
@@ -106,10 +125,14 @@
   <img id="viewerImg" alt="Foto yang dipilih">
   <div class="bar">
     <span id="viewerDate"></span>
-    <button id="btnClose" class="secondary">Tutup</button>
+    <div class="actions" style="margin:0">
+      <button id="btnViewerPdf">Unduh PDF</button>
+      <button id="btnClose" class="secondary">Tutup</button>
+    </div>
   </div>
 </dialog>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
 <script>
   // ====== ISI DENGAN DATA PROYEK SUPABASE ANDA ======
@@ -136,6 +159,10 @@
 
   let stream = null;
   let facing = 'environment';
+  let photos = [];
+  let currentRow = null;
+  let selectMode = false;
+  const selected = new Set();
 
   function setStatus(msg, isError = false) {
     statusEl.textContent = msg;
@@ -243,6 +270,9 @@
       addEmpty('Belum ada foto. Buka kamera lalu ambil foto pertama.');
       return;
     }
+    photos = data;
+    selected.clear();
+    updateSelectUi();
     for (const row of data) {
       const btn = document.createElement('button');
       btn.className = 'thumb';
@@ -252,8 +282,19 @@
       img.src = row.url;
       img.loading = 'lazy';
       img.alt = 'Foto ' + new Date(row.created_at).toLocaleString('id-ID');
-      btn.appendChild(img);
-      btn.addEventListener('click', () => openViewer(row));
+      const tick = document.createElement('span');
+      tick.className = 'tick';
+      tick.textContent = '✓';
+      btn.append(img, tick);
+      btn.addEventListener('click', () => {
+        if (selectMode) {
+          if (selected.has(row.id)) selected.delete(row.id); else selected.add(row.id);
+          btn.classList.toggle('selected', selected.has(row.id));
+          updateSelectUi();
+        } else {
+          openViewer(row);
+        }
+      });
       gallery.appendChild(btn);
     }
   }
@@ -266,6 +307,7 @@
   }
 
   function openViewer(row) {
+    currentRow = row;
     $('viewerImg').src = row.url;
     $('viewerDate').textContent = new Date(row.created_at).toLocaleString('id-ID');
     viewer.showModal();
@@ -279,6 +321,86 @@
   });
   $('btnClose').addEventListener('click', () => viewer.close());
   viewer.addEventListener('click', (e) => { if (e.target === viewer) viewer.close(); });
+
+  // ===== PDF =====
+  function urlToDataUrl(url) {
+    return fetch(url)
+      .then((res) => {
+        if (!res.ok) throw new Error('Gagal mengambil gambar dari Supabase');
+        return res.blob();
+      })
+      .then((blob) => new Promise((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = reject;
+        r.readAsDataURL(blob);
+      }));
+  }
+
+  function loadImage(src) {
+    return new Promise((resolve, reject) => {
+      const i = new Image();
+      i.onload = () => resolve(i);
+      i.onerror = () => reject(new Error('Gambar tidak bisa dibaca'));
+      i.src = src;
+    });
+  }
+
+  // Satu foto per halaman A4, diposisikan di tengah dengan margin 10 mm.
+  async function makePdf(rows) {
+    if (!rows.length) return;
+    const { jsPDF } = window.jspdf;
+    setStatus('Membuat PDF...');
+    try {
+      let pdf = null;
+      for (const row of rows) {
+        const dataUrl = await urlToDataUrl(row.url);
+        const img = await loadImage(dataUrl);
+        const orientation = img.width > img.height ? 'landscape' : 'portrait';
+        if (!pdf) pdf = new jsPDF({ orientation, unit: 'mm', format: 'a4' });
+        else pdf.addPage('a4', orientation);
+
+        const pw = pdf.internal.pageSize.getWidth();
+        const ph = pdf.internal.pageSize.getHeight();
+        const m = 10;
+        const scale = Math.min((pw - 2 * m) / img.width, (ph - 2 * m) / img.height);
+        const w = img.width * scale;
+        const h = img.height * scale;
+        const fmt = dataUrl.startsWith('data:image/png') ? 'PNG' : 'JPEG';
+        pdf.addImage(dataUrl, fmt, (pw - w) / 2, (ph - h) / 2, w, h);
+      }
+      pdf.save('foto-' + new Date().toISOString().slice(0, 10) + '.pdf');
+      setStatus('PDF diunduh.');
+    } catch (err) {
+      setStatus('Gagal membuat PDF: ' + (err.message || err), true);
+    }
+  }
+
+  function updateSelectUi() {
+    $('btnSelect').textContent = selectMode ? 'Batal pilih' : 'Pilih foto';
+    const n = selected.size;
+    $('btnPdfSelected').disabled = n === 0;
+    $('btnPdfSelected').textContent = n ? 'Buat PDF (' + n + ')' : 'Buat PDF';
+  }
+
+  $('btnSelect').addEventListener('click', () => {
+    selectMode = !selectMode;
+    if (!selectMode) {
+      selected.clear();
+      gallery.querySelectorAll('.thumb.selected').forEach((el) => el.classList.remove('selected'));
+    }
+    updateSelectUi();
+    setStatus(selectMode ? 'Klik foto untuk memilih, lalu tekan Buat PDF.' : '');
+  });
+
+  $('btnPdfSelected').addEventListener('click', () => {
+    // urutan PDF mengikuti urutan galeri (terbaru dulu)
+    makePdf(photos.filter((p) => selected.has(p.id)));
+  });
+
+  $('btnViewerPdf').addEventListener('click', () => {
+    if (currentRow) makePdf([currentRow]);
+  });
 
   loadGallery();
 </script>
